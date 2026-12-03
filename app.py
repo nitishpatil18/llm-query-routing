@@ -1,3 +1,4 @@
+import json
 import os
 
 import numpy as np
@@ -33,6 +34,23 @@ def load_bench():
             d["cost"][:, S], d["cost"][:, L], d["ctok"][:, S])
 
 
+@st.cache_data
+def load_trace():
+    with open("data/benchmark_v2.json") as f:
+        bench = {r["id"]: r for r in json.load(f)}
+    latest = {}
+    with open("results/run_results_v2.jsonl") as f:
+        for line in f:
+            r = json.loads(line)
+            latest[(r["id"], r["tier"])] = r
+    items = []
+    for rid, row in bench.items():
+        sm, lg = latest.get((rid, "small")), latest.get((rid, "large"))
+        if sm and lg and "error" not in sm and "error" not in lg:
+            items.append({"row": row, "small": sm, "large": lg})
+    return items
+
+
 def call(tier, question, cap=CAP):
     r = get_client().chat.completions.create(
         model=MODELS[tier],
@@ -63,7 +81,7 @@ with st.sidebar:
     st.write("Small: openai/gpt-oss-20b")
     st.write("Large: openai/gpt-oss-120b")
 
-tab1, tab2 = st.tabs(["Live cascade", "Benchmark evidence"])
+tab1, tab2, tab3 = st.tabs(["Live cascade", "Benchmark evidence", "Question trace"])
 
 with tab1:
     q = st.text_area("Question", height=120, placeholder="Ask anything, e.g. a math word problem or a knowledge question")
@@ -143,3 +161,63 @@ with tab2:
     st.subheader("Total cost vs large-model price (hypothetical multiplier)")
     st.line_chart(chart)
     st.info("At real prices the large model is only about 1.3x the cost of the small one, so the saving is small. As the price gap grows, the cascade's saving grows. The multiplier is hypothetical; accuracy and token counts are the measured values.")
+
+
+with tab3:
+    items = load_trace()
+    st.caption("Replays one benchmark question from the recorded runs. No API calls are made.")
+    sources = sorted({it["row"]["source"] for it in items})
+    f1, f2, f3 = st.columns(3)
+    src = f1.selectbox("Source", ["all"] + sources)
+    only_esc = f2.checkbox("Only questions where the cap rule escalates")
+    only_gap = f3.checkbox("Only questions where small is wrong and large is right")
+    view = [it for it in items
+            if (src == "all" or it["row"]["source"] == src)
+            and (not only_esc or it["small"]["completion_tokens"] >= CAP)
+            and (not only_gap or (not it["small"]["correct"] and it["large"]["correct"]))]
+    if not view:
+        st.warning("No questions match these filters.")
+    else:
+        labels = [f"{i + 1}. [{it['row']['source']}] {it['row']['question'][:70]}".replace("\n", " ")
+                  for i, it in enumerate(view)]
+        pick = st.selectbox(f"Question ({len(view)} match)", range(len(view)), format_func=lambda i: labels[i])
+        it = view[pick]
+        row, sm, lg = it["row"], it["small"], it["large"]
+        st.markdown(f"**Question ({row['source']})**")
+        st.write(row["question"])
+        if row.get("choices"):
+            for i, ch in enumerate(row["choices"]):
+                st.write(f"{'ABCDEFGHIJ'[i]}. {ch}")
+        st.write(f"Reference answer: {row['answer']}")
+
+        def price(rec, tier):
+            pp, cp = PRICE[tier]
+            return rec["prompt_tokens"] * pp + rec["completion_tokens"] * cp
+
+        def call_row(step, tier, rec, called):
+            return {"step": step, "model": MODELS[tier], "called in cascade": called,
+                    "finish": rec.get("finish_reason", "n/a"), "prompt tok": rec["prompt_tokens"],
+                    "completion tok": rec["completion_tokens"], "latency (s)": rec.get("latency_s"),
+                    "cost (USD)": f"{price(rec, tier):.6f}", "answer": str(rec.get("parsed_answer")),
+                    "correct": "yes" if rec["correct"] else "no"}
+
+        esc = sm["completion_tokens"] >= CAP
+        st.subheader("Trace")
+        st.dataframe(pd.DataFrame([
+            call_row("1. small call", "small", sm, "yes"),
+            call_row("3. large call (only if escalated)", "large", lg, "yes" if esc else "no, recorded for reference"),
+        ]), hide_index=True)
+        if esc:
+            st.warning(f"Step 2, cap rule: the small model used {sm['completion_tokens']} tokens (cap {CAP}) without finishing, so the cascade escalates to the large model.")
+        else:
+            st.success(f"Step 2, cap rule: the small model finished with {sm['completion_tokens']} tokens (cap {CAP}), so its answer is kept and the large model is not called.")
+
+        final = lg if esc else sm
+        casc = price(sm, "small") + (mult * price(lg, "large") if esc else 0.0)
+        always_l = mult * price(lg, "large")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Final answer from", "large" if esc else "small")
+        m2.metric("Final answer correct", "yes" if final["correct"] else "no")
+        m3.metric("Cascade cost", f"${casc:.6f}")
+        m4.metric("Always-large cost", f"${always_l:.6f}", f"{(1 - casc / always_l) * 100:.1f}% saved", delta_color="off")
+        st.caption(f"Recorded benchmark run. Large-model price multiplier in use: x{mult}" + (" (hypothetical)" if mult != 1 else " (real prices)") + ". Truncated answers count as wrong.")
