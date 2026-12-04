@@ -7,7 +7,9 @@ import time
 from collections import defaultdict
 
 import httpx
+from dotenv import load_dotenv
 
+load_dotenv(".env")
 KEY = os.environ["GEMINI_API_KEY"]
 MODELS = {"small": "gemini-3.1-flash-lite", "large": "gemini-3.5-flash"}
 PRICE = {"small": (0.25, 1.50), "large": (1.50, 9.00)}  # USD per 1M tokens (input, output incl. thinking), list prices
