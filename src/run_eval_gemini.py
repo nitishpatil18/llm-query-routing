@@ -131,7 +131,13 @@ def call(model, prompt):
             return j, dt
         full = str(j.get("error", {}).get("message"))
         if r.status_code == 429:
-            if "PerDay" in r.text:
+            qids = []
+            for det in (j.get("error", {}).get("details") or []):
+                for v in det.get("violations", []) or []:
+                    qids.append(f"{v.get('quotaId') or v.get('quotaMetric')}={v.get('quotaValue')}")
+            if qids:
+                print(f"  429 quota: {sorted(set(qids))} | retryDelay {retry_delay(j, full):.0f}s", flush=True)
+            if any("PerDay" in q for q in qids) or (not qids and "PerDay" in r.text):
                 raise DailyQuota(full[:200])
             waits += 1
             if waits > 50:
