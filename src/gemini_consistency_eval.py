@@ -9,6 +9,9 @@ from sklearn.model_selection import KFold
 PRICE = {"small": (0.25, 1.50), "large": (1.50, 9.00)}  # USD per 1M tokens (input, output incl. thinking), list prices
 SCOPE = ("mmlu", "mmlupro")
 K = 4
+SEEN_N = 135  # mc questions with a large result when the rule was first looked at (Dec 10)
+MODE = sys.argv[1] if len(sys.argv) > 1 else "all"
+assert MODE in ("all", "discovery", "confirm"), MODE
 FRACTIONS = [0.1, 0.2, 0.3, 0.4, 0.5]
 THRESHOLDS = [1.0, 0.8, 0.6]  # escalate when the majority share is below this; fixed in advance, not tuned
 B = 2000
@@ -36,13 +39,19 @@ ids = [str(i) for i in d["ids"]]
 srcs = [str(s) for s in d["sources"]]
 
 latest = {}
-for r in read_jsonl("results/run_results_gemini.jsonl"):
+first_ok = {}
+for pos, r in enumerate(read_jsonl("results/run_results_gemini.jsonl")):
     latest[(r["id"], r["tier"])] = r
+    if r["tier"] == "large" and "error" not in r and r["id"] not in first_ok:
+        first_ok[r["id"]] = pos
 samples = defaultdict(dict)
 for r in read_jsonl("results/run_samples_gemini.jsonl"):
     if "error" not in r:
         samples[r["id"]][r["k"]] = r
 
+src_of = dict(zip(ids, srcs))
+mc_order = sorted((p, rid) for rid, p in first_ok.items() if src_of.get(rid) in SCOPE)
+SEEN = {rid for _, rid in mc_order[:SEEN_N]}
 rows = []
 for i, rid in enumerate(ids):
     s, l = latest.get((rid, "small")), latest.get((rid, "large"))
@@ -50,6 +59,10 @@ for i, rid in enumerate(ids):
     if not (s and l) or "error" in s or "error" in l or srcs[i] not in SCOPE:
         continue
     if any(k not in sm for k in range(1, K + 1)):
+        continue
+    if MODE == "confirm" and rid in SEEN:
+        continue
+    if MODE == "discovery" and rid not in SEEN:
         continue
     answers = [str(s["parsed_answer"])] + [str(sm[k]["parsed_answer"]) for k in range(1, K + 1)]
     counts = Counter(answers)
@@ -70,7 +83,7 @@ ix = np.array([r["i"] for r in rows])
 cs, cl, mv = (np.array([r[k] for r in rows]) for k in ("cs", "cl", "mv"))
 ps, pl, samp, share = (np.array([r[k] for r in rows]) for k in ("ps", "pl", "samp", "share"))
 
-print(f"questions with large results and all {K} samples: {n}")
+print(f"mode={MODE} (seen set {len(SEEN)}): questions with large results and all {K} samples: {n}")
 if n < 100:
     print(f"WARNING: n={n} is small, treat as a preview.")
 print(f"always-small (single answer) acc={cs.mean():.3f} | small majority vote of {K + 1} acc={mv.mean():.3f} | always-large acc={cl.mean():.3f}")
@@ -134,6 +147,24 @@ for p in FRACTIONS:
     orc = np.zeros(n, dtype=bool)
     orc[np.argsort(-(cl - cs), kind="stable")[:k]] = True
     print(f"{'':26s} oracle ranking at this fraction: acc={metrics(orc, cs, full)[0][0]:.3f}")
+
+print("\n--- exploratory: embedding + agreement in one logistic model (out-of-fold) ---")
+zs = (share - share.mean()) / (share.std() + 1e-9)
+Xc = np.hstack([Xf, zs[:, None]])
+comb = np.zeros(n)
+for seed in range(5):
+    for tr, te in KFold(5, shuffle=True, random_state=seed).split(Xc):
+        if len(set(cs[tr])) < 2:
+            comb[te] += cs[tr].mean() / 5
+        else:
+            m = LogisticRegression(C=1.0, max_iter=1000).fit(Xc[tr], cs[tr])
+            comb[te] += m.predict_proba(Xc[te])[:, 1] / 5
+rank_c = np.argsort(comb, kind="stable")
+for p in FRACTIONS:
+    k = max(1, round(p * n))
+    route = np.zeros(n, dtype=bool)
+    route[rank_c[:k]] = True
+    report(f"C top {int(p * 100)}%", route, cs)
 
 print("\nnotes: costs are list prices for tokens used (answer + thinking). the small model is paid 5 times on every")
 print("question, large only when escalated. the mix baseline blends single small answers and large at equal total cost.")
