@@ -81,7 +81,7 @@ with st.sidebar:
     st.write("Small: openai/gpt-oss-20b")
     st.write("Large: openai/gpt-oss-120b")
 
-tab1, tab2, tab3 = st.tabs(["Live cascade", "Benchmark evidence", "Question trace"])
+tab1, tab2, tab3, tab4 = st.tabs(["Live cascade", "Benchmark evidence", "Question trace", "Gemini pool"])
 
 with tab1:
     q = st.text_area("Question", height=120, placeholder="Ask anything, e.g. a math word problem or a knowledge question")
@@ -221,3 +221,144 @@ with tab3:
         m3.metric("Cascade cost", f"${casc:.6f}")
         m4.metric("Always-large cost", f"${always_l:.6f}", f"{(1 - casc / always_l) * 100:.1f}% saved", delta_color="off")
         st.caption(f"Recorded benchmark run. Large-model price multiplier in use: x{mult}" + (" (hypothetical)" if mult != 1 else " (real prices)") + ". Truncated answers count as wrong.")
+
+
+# ---------- Gemini pool tab (recorded runs, no API calls) ----------
+GPRICE = {"small": (0.25, 1.50), "large": (1.50, 9.00)}  # USD per 1M tokens (input, output incl. thinking), list prices
+
+
+def gcost(tier, rec):
+    pi, po = GPRICE[tier]
+    return (rec["prompt_tokens"] * pi + rec["completion_tokens"] * po) / 1e6
+
+
+@st.cache_data
+def load_gemini():
+    from collections import Counter
+    with open("data/benchmark_v2.json") as f:
+        bench = {r["id"]: r for r in json.load(f)}
+    latest = {}
+    with open("results/run_results_gemini.jsonl") as f:
+        for line in f:
+            r = json.loads(line)
+            if "error" not in r:
+                latest[(r["id"], r["tier"])] = r
+    samples = {}
+    with open("results/run_samples_gemini.jsonl") as f:
+        for line in f:
+            r = json.loads(line)
+            if "error" not in r:
+                samples.setdefault(r["id"], {})[r["k"]] = r
+    items = []
+    for rid, row in bench.items():
+        if row["source"] not in ("mmlu", "mmlupro"):
+            continue
+        sm, lg, sp = latest.get((rid, "small")), latest.get((rid, "large")), samples.get(rid, {})
+        if sm and lg and len(sp) == 4:
+            smp = [sp[k] for k in sorted(sp)]
+            answers = [sm.get("parsed_answer")] + [x.get("parsed_answer") for x in smp]
+            share = Counter(answers).most_common(1)[0][1] / len(answers)
+            items.append({"row": row, "small": sm, "large": lg, "samples": smp, "answers": answers, "share": share})
+    return items
+
+
+with tab4:
+    gitems = load_gemini()
+    ng = len(gitems)
+    st.caption(f"Second model pool: gemini-3.1-flash-lite (small) vs gemini-3.5-flash (large) on {ng} multiple-choice questions (MMLU, MMLU-Pro). "
+               "Replays recorded runs, no API calls. Costs are list price computed from token counts; the free tier billed $0. "
+               "The sidebar settings apply to the Groq pool only.")
+    gs = np.array([it["small"]["correct"] for it in gitems], dtype=float)
+    gl = np.array([it["large"]["correct"] for it in gitems], dtype=float)
+    cs_ = np.array([gcost("small", it["small"]) for it in gitems])
+    cl_ = np.array([gcost("large", it["large"]) for it in gitems])
+    srcn = np.array([it["row"]["source"] for it in gitems])
+    share = np.array([it["share"] for it in gitems])
+
+    grows = []
+    for name in ["mmlu", "mmlupro", "all"]:
+        m = np.ones(ng, dtype=bool) if name == "all" else srcn == name
+        grows.append({"source": name, "n": int(m.sum()), "small acc": f"{gs[m].mean():.3f}", "large acc": f"{gl[m].mean():.3f}",
+                      "small $/q": f"{cs_[m].mean():.5f}", "large $/q": f"{cl_[m].mean():.5f}",
+                      "large/small cost": f"{cl_[m].sum() / cs_[m].sum():.1f}x"})
+    st.subheader("Pool results")
+    st.dataframe(pd.DataFrame(grows), hide_index=True)
+
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Small wrong, large right", int(((gs == 0) & (gl == 1)).sum()))
+    h2.metric("Small right, large wrong", int(((gs == 1) & (gl == 0)).sum()))
+    h3.metric("Both right", int(((gs == 1) & (gl == 1)).sum()))
+    h4.metric("Both wrong", int(((gs == 0) & (gl == 0)).sum()))
+    orc_acc = ((gs == 1) | (gl == 1)).mean()
+    orc_cost = np.where(gs == 1, cs_, np.where(gl == 1, cl_, cs_)).sum() / cl_.sum()
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Oracle accuracy", f"{orc_acc:.3f}")
+    k2.metric("Oracle cost vs always-large", f"{orc_cost:.3f}x")
+    k3.metric("Unanimous (5 of 5 agree)", int((share == 1.0).sum()))
+    k4.metric("Small answers disagree", int((share < 1.0).sum()))
+
+    st.subheader("Learned router vs random mixing")
+    st.caption("Reported results from src/gemini_eval.py: logistic regression on question embeddings, 5-fold out-of-fold scores averaged over 5 fold seeds. "
+               "Gap = accuracy points above the random-mix line at equal cost, bootstrap 95% CI. Scores are cross-validated over all 275 questions, not frozen and tested on later data.")
+    st.dataframe(pd.DataFrame([
+        {"escalated": "10%", "cost (x always-large)": "0.15", "accuracy": "0.778", "random mix": "0.769", "gap [95% CI]": "+0.9 [-0.9, +2.7]"},
+        {"escalated": "20%", "cost (x always-large)": "0.29", "accuracy": "0.822", "random mix": "0.790", "gap [95% CI]": "+3.2 [+0.8, +5.6]"},
+        {"escalated": "30%", "cost (x always-large)": "0.38", "accuracy": "0.847", "random mix": "0.804", "gap [95% CI]": "+4.4 [+1.7, +6.9]"},
+        {"escalated": "40%", "cost (x always-large)": "0.49", "accuracy": "0.869", "random mix": "0.820", "gap [95% CI]": "+4.9 [+2.3, +7.4]"},
+        {"escalated": "50%", "cost (x always-large)": "0.60", "accuracy": "0.873", "random mix": "0.835", "gap [95% CI]": "+3.8 [+1.3, +6.2]"},
+    ]), hide_index=True)
+
+    st.subheader("Question trace (self-consistency rule)")
+    st.caption("Rule shown: the small model answers 5 times (the original plus 4 samples); if the answers disagree, escalate to the large model. "
+               "This rule was not confirmed on held-out questions (see README); it is shown to illustrate the signal, not as a recommendation.")
+    gsrcs = sorted({it["row"]["source"] for it in gitems})
+    g1, g2, g3 = st.columns(3)
+    gsrc = g1.selectbox("Source", ["all"] + gsrcs, key="g_src")
+    g_gap = g2.checkbox("Only questions where small is wrong and large is right", key="g_gap")
+    g_dis = g3.checkbox("Only questions where the 5 small answers disagree", key="g_dis")
+    gview = [it for it in gitems
+             if (gsrc == "all" or it["row"]["source"] == gsrc)
+             and (not g_gap or (not it["small"]["correct"] and it["large"]["correct"]))
+             and (not g_dis or it["share"] < 1.0)]
+    if not gview:
+        st.warning("No questions match these filters.")
+    else:
+        glabels = [f"{i + 1}. [{it['row']['source']}] {it['row']['question'][:70]}".replace("\n", " ") for i, it in enumerate(gview)]
+        gpick = st.selectbox(f"Question ({len(gview)} match)", range(len(gview)), format_func=lambda i: glabels[i], key="g_pick")
+        it = gview[gpick]
+        row, sm, lg, smp = it["row"], it["small"], it["large"], it["samples"]
+        st.markdown(f"**Question ({row['source']})**")
+        st.write(row["question"])
+        if row.get("choices"):
+            for i, ch in enumerate(row["choices"]):
+                st.write(f"{'ABCDEFGHIJ'[i]}. {ch}")
+        st.write(f"Reference answer: {row['answer']}")
+
+        samp_cost = sum(gcost("small", x) for x in smp)
+        st.dataframe(pd.DataFrame([
+            {"step": "1. small call (original answer)", "model": "gemini-3.1-flash-lite", "prompt tok": sm["prompt_tokens"],
+             "completion tok": str(sm["completion_tokens"]), "answer": str(sm.get("parsed_answer")),
+             "correct": "yes" if sm["correct"] else "no", "cost (USD)": f"{gcost('small', sm):.6f}"},
+            {"step": "2. four extra small samples", "model": "gemini-3.1-flash-lite", "prompt tok": sum(x["prompt_tokens"] for x in smp),
+             "completion tok": str(sum(x["completion_tokens"] for x in smp)), "answer": ", ".join(str(x.get("parsed_answer")) for x in smp),
+             "correct": "n/a", "cost (USD)": f"{samp_cost:.6f}"},
+            {"step": "4. large call (only if escalated)", "model": "gemini-3.5-flash", "prompt tok": lg["prompt_tokens"],
+             "completion tok": f"{lg['completion_tokens']} (thinking {lg['thinking_tokens']})", "answer": str(lg.get("parsed_answer")),
+             "correct": "yes" if lg["correct"] else "no", "cost (USD)": f"{gcost('large', lg):.6f}"},
+        ]), hide_index=True)
+
+        esc_g = it["share"] < 1.0
+        agree = round(it["share"] * len(it["answers"]))
+        if esc_g:
+            st.warning(f"Step 3, consistency rule: only {agree} of {len(it['answers'])} small answers agree, so the rule escalates to the large model.")
+        else:
+            st.success("Step 3, consistency rule: all 5 small answers agree, so the original small answer is kept and the large model is not called.")
+        final_g = lg if esc_g else sm
+        rule_cost = gcost("small", sm) + samp_cost + (gcost("large", lg) if esc_g else 0.0)
+        always_g = gcost("large", lg)
+        n1, n2, n3, n4 = st.columns(4)
+        n1.metric("Final answer from", "large" if esc_g else "small")
+        n2.metric("Final answer correct", "yes" if final_g["correct"] else "no")
+        n3.metric("Rule cost (incl. sampling)", f"${rule_cost:.6f}")
+        n4.metric("Always-large cost", f"${always_g:.6f}", f"{(1 - rule_cost / always_g) * 100:.1f}% saved", delta_color="off")
+        st.caption("Recorded runs at list price. Sampling cost is charged on every question.")
