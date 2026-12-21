@@ -113,7 +113,14 @@ Honesty notes:
 
     streamlit run app.py
 
-Two tabs. "Live cascade": the small model answers, and the app escalates to the large model only if the small one runs out of its token budget; it shows tokens and measured cost for each step. "Benchmark evidence": the table and cost-vs-price chart above, from the logged data. A sidebar slider lowers the small model's cap for demonstration only, so an escalation can be shown live.
+Four tabs:
+
+- "Live cascade": the small Groq model answers, and the app escalates to the large model only if the small one runs out of its token budget; it shows tokens and measured cost for each step. This is the only tab that calls an API and needs `GROQ_API_KEY` in `.env`.
+- "Benchmark evidence": the table and cost-vs-price chart above, from the logged Groq data.
+- "Question trace": replays one recorded Groq benchmark question, with the cap rule applied step by step.
+- "Gemini pool": replays the Gemini results: pool table, headroom counts, the learned-router table, and a per-question trace of the self-consistency rule (5 small answers, escalate on disagreement) with its cost.
+
+All tabs except "Live cascade" replay recorded results and need no key. A sidebar slider lowers the small model's cap for demonstration only, so an escalation can be shown live; the sidebar price multiplier applies to the Groq tabs only.
 
 ## Layout
 
