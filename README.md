@@ -4,7 +4,7 @@ When does it pay to route a query to a cheaper LLM, and what signal should drive
 
 **Status:** complete. Main benchmark (510 questions x 3 models), held-out validation, HumanEval (164 problems x 3 models) and a second model pool on Gemini (275 multiple-choice questions x 2 models) are all done.
 
-**Headline:** on the Groq pool (1.3x realized price ratio, no accuracy gap beyond truncation) routing does not beat random mixing at real prices. On the Gemini pool (85x cost ratio, 15-point accuracy gap) a learned embedding router beats random mixing by 3 to 5 accuracy points at 20 to 50% of questions escalated.
+**Headline:** on the Groq pool (1.3x realized price ratio, no accuracy gap beyond truncation) routing does not beat random mixing at real prices. On the Gemini pool (85x cost ratio, 15-point accuracy gap) a learned embedding router beats random mixing by 3 to 5 accuracy points at 20 to 50% of questions escalated in cross-validation; a frozen test on later questions agrees in direction but is weaker and mostly not distinguishable from zero.
 
 ## Model pool and benchmark
 
@@ -97,6 +97,18 @@ The Groq pool has almost no price gap and no accuracy gap beyond truncation, so 
 
 At 40% escalated the router recovers 82% of the gap between always-small (0.749) and always-large (0.895) for 49% of large's cost. The oracle is still far ahead, so most of the headroom is uncaptured.
 
+**Frozen test.** The router was also fit once on the first 135 questions (those with large results at the first look) and scored on the 140 later ones, with nothing tuned on them. On the later questions always-small scores 0.786 and always-large 0.900. The AUC for "small is correct" is 0.606.
+
+| escalated | cost (x always-large) | accuracy | random mix | gap [95% CI] |
+|---|---|---|---|---|
+| 10% | 0.13 | 0.829 | 0.800 | +2.9 [+0.3, +5.7] |
+| 20% | 0.28 | 0.843 | 0.816 | +2.7 [-0.1, +5.8] |
+| 30% | 0.37 | 0.850 | 0.827 | +2.3 [-0.8, +5.6] |
+| 40% | 0.44 | 0.864 | 0.835 | +3.0 [-0.4, +6.2] |
+| 50% | 0.50 | 0.857 | 0.843 | +1.4 [-1.7, +4.5] |
+
+All five fractions are above the random-mix line, but only the 10% interval excludes zero. This is weaker than the cross-validated table, which is expected with 135 training questions, and 140 test questions are too few to confirm it on their own. For reference, the cross-validated scores restricted to the same 140 questions (a post-hoc view, not a held-out result) give +1.5 to +4.6 points, with 3 of 5 fractions clearing zero.
+
 **Self-consistency.** The small model answers 5 times (the original plus 4 extra samples at default temperature); escalate when the answers disagree. Disagreement is informative: unanimous answers are right 82.3% of the time (231 questions), disagreeing ones 36.4% (16 of 44). As a routing rule it was not confirmed. The thresholds (escalate if agreement is below 1.0, 0.8 or 0.6) were fixed before looking at any results, and the sampling cost (roughly 4 to 6% of always-large) is charged. Pooled over 275 questions the rule "escalate unless unanimous" gains +2.8 points over mixing [+0.1, +5.4], at 0.34x cost. Split by when the large results existed:
 
 - first 135 questions, already labelled when the signal was first inspected: +4.7 [-0.0, +9.0]
@@ -106,7 +118,7 @@ Combining agreement with the embedding score in one logistic model did not beat 
 
 Honesty notes:
 - An early look at 91 questions found the learned router indistinguishable from mixing. With 275 it clears zero at 4 of 5 fractions. The method did not change; the earlier run was underpowered.
-- Router scores are cross-validated over all 275 questions, not frozen and tested on later data.
+- The router table above is cross-validated over all 275 questions. The frozen version (fit on the first 135, scored on the 140 later ones) is weaker and mostly not distinguishable from zero.
 - 4 of 5 fractions clearing zero are adjacent and correlated points, not independent confirmations.
 
 ## Demo
@@ -149,6 +161,7 @@ All tabs except "Live cascade" replay recorded results and need no key. A sideba
     python3 src/run_samples_gemini.py       # 4 extra small-model answers per multiple-choice question
     python3 src/gemini_eval.py              # headroom and learned router vs random mixing
     python3 src/gemini_consistency_eval.py all   # self-consistency; also: discovery, confirm
+    python3 src/gemini_router_holdout.py    # frozen router test: fit on 135 questions, score the 140 later ones
 
 ## Limitations
 

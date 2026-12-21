@@ -6,7 +6,7 @@ Repository: github.com/nitishpatil18/llm-query-routing
 
 When does it pay to route a query to a cheaper LLM instead of a stronger one, and what signal should drive that decision? The project measures this end to end on real model calls (no simulated or estimated outputs) and compares every routing idea against the correct baseline: randomly mixing the cheap and the expensive model at the same accuracy.
 
-Headline: on the Groq pool (1.3x realized price ratio, no accuracy gap beyond truncation) routing does not beat random mixing at real prices. On a second pool of two Gemini models (85x cost ratio at list price, 15-point accuracy gap) a learned embedding router beats random mixing by about 3 to 5 accuracy points at 20 to 50% of questions escalated.
+Headline: on the Groq pool (1.3x realized price ratio, no accuracy gap beyond truncation) routing does not beat random mixing at real prices. On a second pool of two Gemini models (85x cost ratio at list price, 15-point accuracy gap) a learned embedding router beats random mixing by about 3 to 5 accuracy points at 20 to 50% of questions escalated in cross-validation; a frozen test on later questions agrees in direction but is weaker and mostly not distinguishable from zero.
 
 ## 2. What was delivered
 
@@ -141,6 +141,18 @@ Learned router (logistic regression on MiniLM question embeddings, escalating th
 
 At 40% escalated the router recovers 82% of the gap between always-small (0.749) and always-large (0.895) for 49% of large's cost. Four of five fractions clear zero; they are adjacent and correlated, not independent confirmations. An earlier look at 91 questions was indistinguishable from mixing; the method did not change, the run was underpowered.
 
+**Frozen test.** The router was also fit once on the first 135 questions (those with large results at the first look) and scored on the 140 later ones, with nothing tuned on them. On the later questions always-small scores 0.786 and always-large 0.900. The AUC for "small is correct" is 0.606.
+
+| escalated | cost (x always-large) | accuracy | random mix | gap [95% CI] |
+|---|---|---|---|---|
+| 10% | 0.13 | 0.829 | 0.800 | +2.9 [+0.3, +5.7] |
+| 20% | 0.28 | 0.843 | 0.816 | +2.7 [-0.1, +5.8] |
+| 30% | 0.37 | 0.850 | 0.827 | +2.3 [-0.8, +5.6] |
+| 40% | 0.44 | 0.864 | 0.835 | +3.0 [-0.4, +6.2] |
+| 50% | 0.50 | 0.857 | 0.843 | +1.4 [-1.7, +4.5] |
+
+All five fractions are above the random-mix line, but only the 10% interval excludes zero. This is weaker than the cross-validated table, which is expected with 135 training questions, and 140 test questions are too few to confirm it on their own. For reference, the cross-validated scores restricted to the same 140 questions (a post-hoc view, not a held-out result) give +1.5 to +4.6 points, with 3 of 5 fractions clearing zero.
+
 Self-consistency: the small model answers 5 times (the original plus 4 extra samples); escalate when the answers disagree. Sampling overhead is about 4 to 6% of always-large's cost and is charged.
 
 - Calibration: unanimous answers are right 82.3% of the time (231 questions); disagreeing ones 36.4% (16 of 44). The majority vote of 5 with no escalation scores 0.760.
@@ -172,7 +184,7 @@ In all six settings the bandit has lower utility than always-small and scores be
 2. A learned pre-call router, which sees only the question text, has weak signal (AUC 0.64) and does not robustly beat random mixing.
 3. A cascade pays for the small call on every question, so it beats mixing only if it escalates fewer than (1 - cost_small / cost_large) as many questions as mixing needs for the same accuracy. That is easy when the large model is clearly costlier and hard when it is barely costlier.
 4. The simplest rule (escalate when the small model fails to finish) matches always-large accuracy and wins clearly once the large model costs about 1.6x or more.
-5. When a real accuracy gap exists (Gemini pool: 0.749 vs 0.895 at an 85x list-price cost ratio), a learned embedding router does beat random mixing: about +3 to +5 accuracy points at 20 to 50% escalated, recovering 82% of the gap at 40% for 49% of the large model's cost. This is consistent with the Groq null results being a property of that pool, not evidence that routing cannot work.
+5. When a real accuracy gap exists (Gemini pool: 0.749 vs 0.895 at an 85x list-price cost ratio), a learned embedding router does beat random mixing: about +3 to +5 accuracy points at 20 to 50% escalated, recovering 82% of the gap at 40% for 49% of the large model's cost. This is consistent with the Groq null results being a property of that pool, not evidence that routing cannot work. A frozen test on later questions agrees in direction but is weaker (+1.4 to +3.0 points, 1 of 5 fractions clears zero).
 6. The small model's own disagreement across 5 samples carries signal (unanimous answers 82.3% right, disagreeing ones 36.4%), but as a routing rule it was not confirmed on held-out questions (+0.8 [-1.9, +3.9]), and adding it to the embedding score did not help.
 7. Most of the oracle headroom is still uncaptured (oracle 0.927 at 0.246x of large's cost; the router reaches 0.869 at 0.49x).
 
@@ -210,7 +222,7 @@ In all six settings the bandit has lower utility than always-small and scores be
 - The code grader runs generated code in a locked-down subprocess (timeout, memory and file limits, empty environment); it is a guard, not a hard sandbox.
 - Gemini pool: free tier, so costs are list price and not billed; temperature left at the API default, so reruns can differ slightly; the small model does not think while the large one does.
 - Gemini pool: 5 of 80 MMLU questions are missing; only multiple-choice questions were routed; the benchmarks are public, so training-data contamination is possible; free-tier content may be used by the provider.
-- Gemini router scores are cross-validated over all 275 questions, not frozen and tested on later data. The self-consistency discovery and held-out split is by when large results existed, not pre-registered.
+- The Gemini router table is cross-validated over all 275 questions. A frozen version (fit on the first 135, tested on the 140 later ones) is weaker and mostly not distinguishable from zero (5.7). The discovery and held-out split is by when large results existed, not pre-registered.
 
 ## 10. Not done (future work)
 
@@ -219,7 +231,7 @@ In all six settings the bandit has lower utility than always-small and scores be
 - A semantic caching layer before routing.
 - A three-tier cascade (small, large, premium).
 - Other code benchmarks and harder code tasks.
-- Freezing the Gemini embedding router on earlier questions and testing it on later ones.
+- A larger or pre-registered frozen test of the Gemini router (the 135-question training set was small).
 - Routing GSM8K and MATH in the Gemini pool, and running the 5 missing MMLU questions.
 
 ## 11. Repository map and key commits
@@ -253,4 +265,5 @@ Key commits: 6ab9cfe (first push), 5224c09 (cascade vs router comparison, nested
     python3 src/run_samples_gemini.py       # 4 extra small-model answers per multiple-choice question
     python3 src/gemini_eval.py              # headroom and learned router vs random mixing
     python3 src/gemini_consistency_eval.py all   # self-consistency; also: discovery, confirm
+    python3 src/gemini_router_holdout.py    # frozen router test: fit on 135 questions, score the 140 later ones
     streamlit run app.py
