@@ -1,8 +1,10 @@
 # Adaptive Cost-Aware Query Routing for LLMs
 
-When does it pay to route a query to a cheaper LLM, and what signal should drive that decision? This project measures it end to end on real model calls (nothing simulated or estimated): three Groq-hosted models, four benchmarks, real per-token prices, and a statistical comparison against the right baseline, which is randomly mixing the cheap and the expensive model.
+When does it pay to route a query to a cheaper LLM, and what signal should drive that decision? This project measures it end to end on real model calls (nothing simulated or estimated): three Groq-hosted models, four benchmarks, real per-token prices, and a statistical comparison against the right baseline, which is randomly mixing the cheap and the expensive model. A second pool of two Gemini models, with a much larger price and accuracy gap, is reported after the Groq results.
 
-**Status:** complete. Main benchmark (510 questions x 3 models), held-out validation, and HumanEval (164 problems x 3 models) are all done.
+**Status:** complete. Main benchmark (510 questions x 3 models), held-out validation, HumanEval (164 problems x 3 models) and a second model pool on Gemini (275 multiple-choice questions x 2 models) are all done.
+
+**Headline:** on the Groq pool (1.3x realized price ratio, no accuracy gap beyond truncation) routing does not beat random mixing at real prices. On the Gemini pool (85x cost ratio, 15-point accuracy gap) a learned embedding router beats random mixing by 3 to 5 accuracy points at 20 to 50% of questions escalated.
 
 ## Model pool and benchmark
 
@@ -63,6 +65,50 @@ Small and large pass exactly the same 162 problems; the other two fail on every 
 
 Generated code runs against the official tests in a locked-down subprocess. The grader was checked by running all 164 canonical solutions (all pass) plus two negative controls (src/check_harness.py). These runs happened after the rule was frozen.
 
+## Second pool: Gemini (275 multiple-choice questions)
+
+The Groq pool has almost no price gap and no accuracy gap beyond truncation, so there was little for a router to exploit. A second pool pairs a cheap non-thinking model with a costlier thinking model from the same family:
+
+| tier | model | list price per 1M tokens (input / output incl. thinking) |
+|---|---|---|
+| small | gemini-3.1-flash-lite | $0.25 / $1.50 |
+| large | gemini-3.5-flash | $1.50 / $9.00 |
+
+- Scope: the same multiple-choice prompts and parsers as the Groq runs, 200 MMLU-Pro and 75 MMLU questions. The last 5 of the 80 MMLU questions could not be run (free-tier limit of about 20 large calls a day, plus service overloads). GSM8K and MATH are not routed: the small model already scores 0.975 and 0.960 there.
+- Cost is computed at list price from the returned token counts (answer + thinking). The free tier billed $0, so these are notional costs. Each call is capped at 4096 completion tokens; 2 large answers were truncated, no small ones.
+
+| source | n | small acc | large acc | large/small cost |
+|---|---|---|---|---|
+| MMLU | 75 | 0.853 | 0.907 | 126x |
+| MMLU-Pro | 200 | 0.710 | 0.890 | 79.5x |
+| all | 275 | 0.749 | 0.895 | 85.1x |
+
+**Headroom.** Small wrong and large right on 49 questions (17.8%); small right and large wrong on 9; both right on 197; both wrong on 20. The oracle (cheapest correct model) scores 0.927 at 0.246x of always-large's cost.
+
+**Learned router.** Logistic regression on MiniLM question embeddings, escalating the lowest predicted P(small correct) first. Scores are 5-fold out-of-fold, averaged over 5 fold seeds. Gaps are accuracy points above the random-mix line at equal cost (the Groq tables above report cost points), with bootstrap 95% CIs that resample questions.
+
+| escalated | cost (x always-large) | accuracy | random mix | gap [95% CI] |
+|---|---|---|---|---|
+| 10% | 0.15 | 0.778 | 0.769 | +0.9 [-0.9, +2.7] |
+| 20% | 0.29 | 0.822 | 0.790 | +3.2 [+0.8, +5.6] |
+| 30% | 0.38 | 0.847 | 0.804 | +4.4 [+1.7, +6.9] |
+| 40% | 0.49 | 0.869 | 0.820 | +4.9 [+2.3, +7.4] |
+| 50% | 0.60 | 0.873 | 0.835 | +3.8 [+1.3, +6.2] |
+
+At 40% escalated the router recovers 82% of the gap between always-small (0.749) and always-large (0.895) for 49% of large's cost. The oracle is still far ahead, so most of the headroom is uncaptured.
+
+**Self-consistency.** The small model answers 5 times (the original plus 4 extra samples at default temperature); escalate when the answers disagree. Disagreement is informative: unanimous answers are right 82.3% of the time (231 questions), disagreeing ones 36.4% (16 of 44). As a routing rule it was not confirmed. The thresholds (escalate if agreement is below 1.0, 0.8 or 0.6) were fixed before looking at any results, and the sampling cost (roughly 4 to 6% of always-large) is charged. Pooled over 275 questions the rule "escalate unless unanimous" gains +2.8 points over mixing [+0.1, +5.4], at 0.34x cost. Split by when the large results existed:
+
+- first 135 questions, already labelled when the signal was first inspected: +4.7 [-0.0, +9.0]
+- 140 later questions (held out): +0.8 [-1.9, +3.9]; none of the 21 held-out rows (thresholds, fractions and the combined model) is distinguishable from zero
+
+Combining agreement with the embedding score in one logistic model did not beat the embedding router alone (1 of 5 fractions clears zero).
+
+Honesty notes:
+- An early look at 91 questions found the learned router indistinguishable from mixing. With 275 it clears zero at 4 of 5 fractions. The method did not change; the earlier run was underpowered.
+- Router scores are cross-validated over all 275 questions, not frozen and tested on later data.
+- 4 of 5 fractions clearing zero are adjacent and correlated points, not independent confirmations.
+
 ## Demo
 
     streamlit run app.py
@@ -74,7 +120,7 @@ Two tabs. "Live cascade": the small model answers, and the app escalates to the 
     app.py            Streamlit demo
     src/              pipeline, evaluation runners and analysis scripts (run from the project root)
     data/             benchmark_v2.json, router_features_v2.npz, dev_ids.json (frozen development set)
-    results/          raw model results (run_results_*.jsonl), sweep outputs
+    results/          raw model results (run_results_*.jsonl, run_samples_gemini.jsonl), sweep outputs
     review1/          first-review scripts, data and results (2 tiers, 160 questions)
 
 ## Reproduce
@@ -91,6 +137,11 @@ Two tabs. "Live cascade": the small model answers, and the app escalates to the 
     python3 src/final_eval.py           # held-out validation on rows outside data/dev_ids.json
     python3 src/check_harness.py        # grader check: canonical solutions must pass
     python3 src/run_eval_code.py small      # HumanEval; also: large, premium
+    echo "GEMINI_API_KEY=your_key" >> .env
+    python3 src/run_eval_gemini.py small    # Gemini pair; also: large (resumable, free tier allows about 20 large calls a day)
+    python3 src/run_samples_gemini.py       # 4 extra small-model answers per multiple-choice question
+    python3 src/gemini_eval.py              # headroom and learned router vs random mixing
+    python3 src/gemini_consistency_eval.py all   # self-consistency; also: discovery, confirm
 
 ## Limitations
 
@@ -100,3 +151,5 @@ Two tabs. "Live cascade": the small model answers, and the app escalates to the 
 - Models run on Groq's free tier, which has shared daily token limits.
 - Generated code runs in a locked-down subprocess (timeout, memory and file limits, empty environment). This is a guard, not a hard sandbox.
 - The last 40 large-model HumanEval problems were run under a different Groq account, because the free-tier quota was shared with another project. The model and prices are identical.
+- Gemini pool: free tier, so costs are list price and not billed; the temperature was left at the API default, so reruns can differ slightly; the small model does not think while the large one does, so part of the 85x cost ratio is thinking tokens (the per-token price ratio is 6x).
+- Gemini pool: 5 of 80 MMLU questions are missing, only multiple-choice questions were routed, and the benchmarks are public, so training-data contamination is possible. Free-tier content may be used by the provider.
